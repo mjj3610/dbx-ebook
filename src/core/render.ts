@@ -115,8 +115,8 @@ export function mountChapter(host: HTMLElement, chapter: Chapter | null, cssText
 }
 
 /** 等待 Shadow 内图片解码完成，保证分页测量准确 */
-export async function waitImages(root: ParentNode): Promise<void> {
-  const images = Array.from(root.querySelectorAll('img')) as HTMLImageElement[]
+export async function waitImages(source: ParentNode | Iterable<HTMLImageElement>): Promise<void> {
+  const images = 'querySelectorAll' in source ? Array.from(source.querySelectorAll('img')) : Array.from(source)
   await Promise.all(
     images.map(
       (image) =>
@@ -125,8 +125,13 @@ export async function waitImages(root: ParentNode): Promise<void> {
             resolve()
             return
           }
-          image.onload = () => resolve()
-          image.onerror = () => resolve()
+          const done = () => {
+            image.removeEventListener('load', done)
+            image.removeEventListener('error', done)
+            resolve()
+          }
+          image.addEventListener('load', done)
+          image.addEventListener('error', done)
         }),
     ),
   )

@@ -16,7 +16,7 @@
               v-for="item in modes"
               :key="item.value"
               :class="{ active: reader.mode === item.value }"
-              @click="reader.mode = item.value"
+              @click="selectReadingMode(item.value)"
             >
               {{ t(item.label) }}
             </button>
@@ -178,7 +178,7 @@
 import { onMounted, ref, watch } from 'vue'
 import AppIcon from '../ui/AppIcon.vue'
 import { FONT_FAMILIES, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, PADDING_MAX, PADDING_MIN, PADDING_STEP, THEMES } from '../../core/constants'
-import { persistReader, persistTranslate, persistTts, settings } from '../../core/settings'
+import { persistReader, persistTranslate, persistTts, selectReadingMode, settings } from '../../core/settings'
 import { TtsPlayer, type VoiceOption } from '../../core/tts'
 import type { ReadingMode, ReaderSettings } from '../../core/types'
 import { LOCALES, t } from '../../i18n'

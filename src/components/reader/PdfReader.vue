@@ -4,6 +4,8 @@
     <div
       ref="rootRef"
       class="pages-viewport"
+      :aria-busy="layingOut"
+      @scroll.passive="captureScrollProgress"
       @mouseup="onMouseUp"
       @touchend="onTouchEnd"
       @touchstart.passive="onTouchStart"
@@ -59,6 +61,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
 import { openPdfWithAutoCompat } from '../../core/parsers/pdf'
 import { buildMarkCss, wrapQuote, readSelection } from '../../core/render'
+import { readScrollPosition, restoreScrollPosition } from '../../core/scrollPosition'
 import type { BookDoc, NoteRecord, ReaderSettings } from '../../core/types'
 import { t } from '../../i18n'
 import AppIcon from '../ui/AppIcon.vue'
@@ -68,11 +71,12 @@ const props = defineProps<{
   settings: ReaderSettings
   notes: NoteRecord[]
   initialPage: number
+  initialScrollOffset: number
   zoom: number
 }>()
 
 const emit = defineEmits<{
-  (event: 'progress', payload: { page: number; percent: number }): void
+  (event: 'progress', payload: { page: number; percent: number; scrollOffset: number }): void
   (event: 'selection', payload: { text: string; start: number; end: number; rect: DOMRect } | null): void
   (event: 'ready', payload: { page: number; paragraphs: string[] }): void
   (event: 'loaded', payload: { pageCount: number }): void
@@ -94,6 +98,7 @@ const containerRef = ref<HTMLElement | null>(null)
 const viewportWidth = ref(0)
 const pageRefs = new Map<number, HTMLElement>()
 const renderedPages = new Set<number>()
+const canvasRenders = new WeakMap<HTMLCanvasElement, Promise<void>>()
 
 // pdf.js 实例含私有字段，必须用 shallowRef 存储，避免被 Vue 代理后丢失 this 绑定
 const pdfDoc = shallowRef<PDFDocumentProxy | null>(null)
@@ -112,6 +117,10 @@ const compatDismissed = ref(false)
 
 let observer: IntersectionObserver | null = null
 let resizeObserver: ResizeObserver | null = null
+let scrollOffset = props.initialScrollOffset
+let layoutId = 0
+const layingOut = ref(true)
+let disposed = false
 /** 高亮样式表（挂在 light DOM，卸载时移除） */
 let markStyleEl: HTMLStyleElement | null = null
 
@@ -171,17 +180,18 @@ onMounted(async () => {
   try {
     const opened = await openPdfWithAutoCompat(props.doc.pdfData as ArrayBuffer)
     const doc = opened.doc
+    if (disposed) {
+      await doc.destroy()
+      return
+    }
     compatMode.value = opened.compat
     pdfDoc.value = doc
     pageCount.value = doc.numPages
     currentPage.value = Math.min(props.initialPage, doc.numPages - 1)
-    await computePageSize()
-    await nextTick()
-    await renderVisible()
-    setupObserver()
+    await relayout()
     emit('loaded', { pageCount: doc.numPages })
-    emit('progress', { page: currentPage.value, percent: percentOf(currentPage.value) })
   } catch (error) {
+    if (disposed) return
     console.error('[pdf] 载入失败', error)
     const reason = error instanceof Error ? error.message : String(error)
     docError.value = t('pdf.loadFailed', { reason })
@@ -215,27 +225,38 @@ async function renderPage(index: number): Promise<void> {
   const layer = shell.querySelector('.text-layer') as HTMLElement | null
   if (!canvas || !layer) return
 
-  try {
-    await drawPage(index, doc, canvas, layer)
-    if (pageErrors.value[index]) {
-      const next = { ...pageErrors.value }
-      delete next[index]
-      pageErrors.value = next
+  const id = layoutId
+  const isCurrent = () => !disposed && id === layoutId && pageRefs.get(index) === shell
+  // 排版切换时同一个 canvas 可能仍在绘制，等上一轮结束再重用。
+  const render = (canvasRenders.get(canvas) ?? Promise.resolve()).then(async () => {
+    if (!isCurrent() || renderedPages.has(index)) return
+    try {
+      await drawPage(index, doc, canvas, layer, isCurrent)
+      if (!isCurrent()) return
+      renderedPages.add(index)
+      if (pageErrors.value[index]) {
+        const next = { ...pageErrors.value }
+        delete next[index]
+        pageErrors.value = next
+      }
+    } catch (error) {
+      if (!isCurrent()) return
+      console.error(`[pdf] 第 ${index + 1} 页渲染失败`, error)
+      renderedPages.add(index)
+      pageErrors.value = {
+        ...pageErrors.value,
+        [index]: t('pdf.pageFailed', { reason: error instanceof Error ? error.message : String(error) }),
+      }
     }
-  } catch (error) {
-    console.error(`[pdf] 第 ${index + 1} 页渲染失败`, error)
-    // 标记为已尝试，避免 IntersectionObserver 反复重试同一页造成卡顿
-    renderedPages.add(index)
-    pageErrors.value = {
-      ...pageErrors.value,
-      [index]: t('pdf.pageFailed', { reason: error instanceof Error ? error.message : String(error) }),
-    }
-  }
+  })
+  canvasRenders.set(canvas, render)
+  await render
 }
 
 /** 真正把一页画到画布上并生成文本层 */
-async function drawPage(index: number, doc: PDFDocumentProxy, canvas: HTMLCanvasElement, layer: HTMLElement): Promise<void> {
+async function drawPage(index: number, doc: PDFDocumentProxy, canvas: HTMLCanvasElement, layer: HTMLElement, isCurrent: () => boolean): Promise<void> {
   const page: PDFPageProxy = await doc.getPage(index + 1)
+  if (!isCurrent()) return
   const baseViewport = page.getViewport({ scale: 1 })
   const scale = (pageWidth.value / baseViewport.width) * props.zoom
   const viewport = page.getViewport({ scale })
@@ -255,6 +276,7 @@ async function drawPage(index: number, doc: PDFDocumentProxy, canvas: HTMLCanvas
 
   // 透明文本层：用于选中、复制与高亮定位
   const textContent = await page.getTextContent()
+  if (!isCurrent()) return
   layer.innerHTML = ''
   layer.style.width = `${Math.floor(viewport.width)}px`
   layer.style.height = `${Math.floor(viewport.height)}px`
@@ -286,7 +308,6 @@ async function drawPage(index: number, doc: PDFDocumentProxy, canvas: HTMLCanvas
   }
   pageTexts.value.set(index, paragraphs)
   applyPageNotes(index, layer)
-  renderedPages.add(index)
 }
 
 /** 矩阵乘法（pdf.js 的 6 元仿射矩阵） */
@@ -312,8 +333,9 @@ function applyPageNotes(index: number, layer: HTMLElement): void {
 
 /** 渲染可见页 */
 async function renderVisible(): Promise<void> {
-  for (const index of visiblePages.value) {
-    if (props.settings.mode !== 'scroll' && renderedPages.has(index)) continue
+  const pages = props.settings.mode === 'scroll' ? [currentPage.value] : visiblePages.value
+  for (const index of pages) {
+    if (renderedPages.has(index)) continue
     await renderPage(index)
   }
   emitReady()
@@ -329,7 +351,10 @@ function setupObserver(): void {
         if (!entry.isIntersecting) return
         const index = Number((entry.target as HTMLElement).dataset.index ?? '0')
         if (renderedPages.has(index)) return
-        void renderPage(index)
+        observer?.unobserve(entry.target)
+        void renderPage(index).then(() => {
+          if (index === currentPage.value) emitReady()
+        })
       })
     },
     { root: rootRef.value, rootMargin: '600px 0px' },
@@ -342,6 +367,27 @@ function percentOf(page: number): number {
   return pageCount.value ? page / Math.max(pageCount.value - 1, 1) : 0
 }
 
+function reportProgress(): void {
+  emit('progress', { page: currentPage.value, percent: percentOf(currentPage.value), scrollOffset })
+}
+
+function captureScrollProgress(): void {
+  if (props.settings.mode !== 'scroll') return
+  sampleScrollProgress()
+}
+
+function sampleScrollProgress(): void {
+  const viewport = rootRef.value
+  if (!viewport || layingOut.value) return
+  const position = readScrollPosition(viewport, pageRefs)
+  if (!position) return
+  const changed = position.index !== currentPage.value
+  currentPage.value = position.index
+  scrollOffset = Math.min(position.offset / position.height, 1)
+  reportProgress()
+  if (changed) emitReady()
+}
+
 /** 阅读进度上报 */
 function emitReady(): void {
   const paragraphs = pageTexts.value.get(currentPage.value) ?? []
@@ -352,15 +398,17 @@ function emitReady(): void {
 async function goToPage(target: number): Promise<void> {
   const next = Math.min(Math.max(target, 0), Math.max(pageCount.value - 1, 0))
   currentPage.value = next
+  scrollOffset = 0
   if (props.settings.mode === 'scroll') {
     const shell = pageRefs.get(next)
-    shell?.scrollIntoView({ block: 'start', behavior: 'auto' })
+    const viewport = rootRef.value
+    if (viewport && shell) restoreScrollPosition(viewport, shell, 0)
   } else {
     renderedPages.clear()
     await nextTick()
     await renderVisible()
   }
-  emit('progress', { page: next, percent: percentOf(next) })
+  reportProgress()
   emitReady()
 }
 
@@ -438,19 +486,37 @@ function getParagraphs(): string[] {
 /** 尺寸/排版变化后重算页面并重绘 */
 async function relayout(): Promise<void> {
   if (!pdfDoc.value) return
+  const id = ++layoutId
+  layingOut.value = true
+  observer?.disconnect()
   await nextTick()
   await computePageSize()
+  if (id !== layoutId) return
   renderedPages.clear()
   pageRefs.forEach((el) => {
     const layer = el.querySelector('.text-layer')
     if (layer) layer.innerHTML = ''
   })
   await nextTick()
+  if (id !== layoutId) return
+  const viewport = rootRef.value
+  const shell = pageRefs.get(currentPage.value)
+  if (viewport && props.settings.mode === 'scroll' && shell) {
+    restoreScrollPosition(viewport, shell, scrollOffset)
+  } else if (viewport) {
+    viewport.scrollTop = 0
+  }
+  layingOut.value = false
+  reportProgress()
   await renderVisible()
+  if (id === layoutId) setupObserver()
 }
 
 // 缩放或排版变化：重新计算尺寸并重绘
-watch(() => [props.zoom, props.settings.mode, props.settings.theme], relayout)
+watch(() => [props.zoom, props.settings.mode, props.settings.theme] as const, (next, previous) => {
+  if (previous[1] === 'scroll' && next[1] !== 'scroll') sampleScrollProgress()
+  void relayout()
+})
 
 // 视口宽度变化：双页判定与页面宽度都要跟着变
 watch(viewportWidth, relayout)
@@ -476,6 +542,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  disposed = true
+  layoutId++
   markStyleEl?.remove()
   markStyleEl = null
   observer?.disconnect()
@@ -487,7 +555,7 @@ onBeforeUnmount(() => {
   pdfDoc.value?.destroy().catch(() => undefined)
 })
 
-defineExpose({ next, prev, goToPage, markSpeech, getParagraphs })
+defineExpose({ next, prev, goToPage, markSpeech, getParagraphs, captureScrollProgress })
 </script>
 
 <style scoped>

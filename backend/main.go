@@ -39,7 +39,7 @@ import (
 
 const (
 	pluginID      = "com.mjj3610.ebook"
-	pluginVersion = "1.2.7"
+	pluginVersion = "1.2.8"
 	libraryFile   = "library.json"
 	booksDirName  = "books"
 	configFile    = "config.json"

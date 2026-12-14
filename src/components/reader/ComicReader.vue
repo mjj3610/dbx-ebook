@@ -1,15 +1,14 @@
 <!-- 漫画阅读器：CBZ / CBT 图集，支持单页、双页与滚动 -->
 <template>
-  <div ref="rootRef" class="comic-reader" :class="`mode-${settings.mode}`">
+  <div ref="rootRef" class="comic-reader" :class="`mode-${settings.mode}`" @scroll.passive="captureScrollProgress">
     <div v-if="settings.mode === 'scroll'" class="comic-scroll">
       <img
         v-for="(page, index) in pages"
-        :key="page.name"
+        :key="index"
         :src="page.url"
         :alt="page.name"
         class="comic-img-scroll"
-        loading="lazy"
-        @load="onScrollImageLoad"
+        :loading="index <= eagerThrough ? 'eager' : 'lazy'"
       />
       <div class="scroll-tail" />
     </div>
@@ -41,7 +40,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { waitImages } from '../../core/render'
+import { readScrollPosition, restoreScrollPosition } from '../../core/scrollPosition'
 import type { BookDoc, ReaderSettings } from '../../core/types'
 import { t } from '../../i18n'
 import AppIcon from '../ui/AppIcon.vue'
@@ -50,16 +51,21 @@ const props = defineProps<{
   doc: BookDoc
   settings: ReaderSettings
   initialPage: number
+  initialScrollOffset: number
 }>()
 
 const emit = defineEmits<{
-  (event: 'progress', payload: { page: number; percent: number }): void
+  (event: 'progress', payload: { page: number; percent: number; scrollOffset: number }): void
   (event: 'ready', payload: { page: number; paragraphs: string[] }): void
 }>()
 
 const rootRef = ref<HTMLElement | null>(null)
 const pages = computed(() => props.doc.pages ?? [])
 const currentPage = ref(Math.min(props.initialPage, Math.max(pages.value.length - 1, 0)))
+const eagerThrough = ref(currentPage.value)
+let scrollOffset = props.initialScrollOffset
+let restoreId = 0
+let restoring = false
 
 /** 双页模式一次显示两页 */
 const visiblePages = computed<number[]>(() => {
@@ -74,13 +80,19 @@ const pageLabel = computed(() => `${currentPage.value + 1} / ${pages.value.lengt
 /** 上报进度 */
 function report(): void {
   const total = Math.max(pages.value.length - 1, 1)
-  emit('progress', { page: currentPage.value, percent: currentPage.value / total })
+  emit('progress', { page: currentPage.value, percent: currentPage.value / total, scrollOffset })
   emit('ready', { page: currentPage.value, paragraphs: [] })
 }
 
 /** 跳页 */
 function goToPage(target: number): void {
-  currentPage.value = Math.min(Math.max(target, 0), Math.max(pages.value.length - 1, 0))
+  const page = Math.min(Math.max(target, 0), Math.max(pages.value.length - 1, 0))
+  if (props.settings.mode === 'scroll') {
+    void restoreScroll(page, 0)
+    return
+  }
+  currentPage.value = page
+  scrollOffset = 0
   report()
 }
 
@@ -103,15 +115,60 @@ function prev(): void {
 }
 
 /** 滚动模式：根据滚动位置更新页码 */
-function onScrollImageLoad(): void {
+function captureScrollProgress(): void {
+  const viewport = rootRef.value
+  if (!viewport || restoring) return
+  const images = Array.from(viewport.querySelectorAll<HTMLElement>('.comic-img-scroll'))
+  const position = readScrollPosition(viewport, images.entries())
+  if (!position) return
+  currentPage.value = position.index
+  scrollOffset = Math.min(position.offset / position.height, 1)
   report()
 }
 
+async function restoreScroll(page: number, offset: number): Promise<void> {
+  const id = ++restoreId
+  restoring = true
+  eagerThrough.value = Math.max(eagerThrough.value, page)
+  await nextTick()
+  const viewport = rootRef.value
+  const image = viewport?.querySelectorAll<HTMLElement>('.comic-img-scroll')[page]
+  const container = image?.parentElement
+  if (!viewport || !image || !container) {
+    if (id === restoreId) restoring = false
+    return
+  }
+  // 目标页之前的图片高度共同决定其滚动坐标。
+  const images = Array.from(container.querySelectorAll('img')).slice(0, page + 1)
+  await waitImages(images)
+  if (id !== restoreId) return
+  restoreScrollPosition(viewport, image, offset)
+  currentPage.value = page
+  scrollOffset = offset
+  restoring = false
+  captureScrollProgress()
+}
+
 onMounted(() => {
-  report()
+  if (props.settings.mode === 'scroll') void restoreScroll(currentPage.value, scrollOffset)
+  else report()
 })
 
-defineExpose({ next, prev, goToPage })
+watch(() => props.settings.mode, (mode, previous) => {
+  if (previous === 'scroll') captureScrollProgress()
+  if (mode === 'scroll') void restoreScroll(currentPage.value, scrollOffset)
+  else {
+    restoreId++
+    restoring = false
+    report()
+  }
+})
+
+onBeforeUnmount(() => {
+  restoreId++
+})
+
+defineExpose({ next, prev, goToPage, captureScrollProgress })
 </script>
 
 <style scoped>
