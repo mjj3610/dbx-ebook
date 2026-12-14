@@ -4,7 +4,7 @@
     <!-- 顶栏 -->
     <header class="topbar">
       <div class="left">
-        <button class="icon-btn" :title="t('reader.bookshelf')" @click="emit('back')">
+        <button class="icon-btn" :title="t('reader.bookshelf')" @click="closeBook">
           <AppIcon name="arrowLeft" />
         </button>
         <div class="title-block">
@@ -55,7 +55,7 @@
         <p class="err-title">{{ t('reader.failed') }}</p>
         <p class="err-desc">{{ error }}</p>
         <div class="state-actions">
-          <button class="btn btn-ghost" @click="emit('back')">{{ t('reader.bookshelf') }}</button>
+          <button class="btn btn-ghost" @click="closeBook">{{ t('reader.bookshelf') }}</button>
           <button class="btn btn-primary" @click="load">{{ t('common.retry') }}</button>
         </div>
       </div>
@@ -70,6 +70,7 @@
           :initial-chapter="initialChapter"
           :initial-page="initialPage"
           :initial-percent="initialPercent"
+          :initial-mode="initialMode"
           @progress="onFlowProgress"
           @selection="onSelection"
           @ready="onFlowReady"
@@ -82,6 +83,7 @@
           :settings="settings.reader"
           :notes="notes"
           :initial-page="initialChapter"
+          :initial-scroll-offset="initialScrollOffset"
           :zoom="zoom"
           @progress="onPdfProgress"
           @selection="onSelection"
@@ -95,6 +97,7 @@
           :doc="doc"
           :settings="settings.reader"
           :initial-page="initialChapter"
+          :initial-scroll-offset="initialScrollOffset"
           @progress="onComicProgress"
           @ready="onComicReady"
         />
@@ -227,9 +230,9 @@ import { deleteNote, getBook, listNotes, putNote } from '../core/db'
 import { copyText } from '../core/host'
 import { openBook, saveProgress } from '../core/library'
 import { notesToMarkdown, downloadBlob } from '../core/backup'
-import { settings } from '../core/settings'
+import { restoreReadingMode, settings } from '../core/settings'
 import { buildSegments, TtsPlayer, type SpeechSegment, type TtsState } from '../core/tts'
-import type { BookDoc, NoteColor, NoteRecord } from '../core/types'
+import type { BookDoc, NoteColor, NoteRecord, ReadingProgress } from '../core/types'
 import { uid } from '../core/utils'
 import { t } from '../i18n'
 
@@ -255,6 +258,8 @@ const zoom = ref(1)
 const initialChapter = ref(0)
 const initialPage = ref(0)
 const initialPercent = ref(0)
+const initialMode = ref<ReadingProgress['mode']>()
+const initialScrollOffset = ref(0)
 
 const tocOpen = ref(false)
 const noteOpen = ref(false)
@@ -289,6 +294,10 @@ const ttsSegments = ref<SpeechSegment[]>([])
 const ttsContinuing = ref(false)
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
+type ProgressUpdate = Omit<ReadingProgress, 'updatedAt'>
+let pendingProgress: ProgressUpdate | null = null
+let progressWrite = Promise.resolve()
+let closing = false
 let seekTimer: ReturnType<typeof setTimeout> | null = null
 let disposed = false
 
@@ -362,10 +371,14 @@ async function load(): Promise<void> {
     initialChapter.value = meta.progress?.chapterIndex ?? 0
     initialPage.value = meta.progress?.page ?? 0
     initialPercent.value = meta.progress?.percent ?? 0
+    initialMode.value = meta.progress?.mode
+    initialScrollOffset.value = meta.progress?.scrollOffset ?? 0
     currentChapter.value = initialChapter.value
 
     const parsed = await openBook(props.bookId)
     if (disposed) return
+    const wasLegacyScroll = parsed.kind === 'flow' && initialPage.value === 0 && initialPercent.value > 0
+    restoreReadingMode(initialMode.value ?? (wasLegacyScroll ? 'scroll' : undefined))
     doc.value = parsed
     notes.value = await listNotes(props.bookId)
     pageCount.value = parsed.kind === 'pdf' ? parsed.pageCount ?? 1 : parsed.kind === 'comic' ? parsed.pages?.length ?? 1 : 1
@@ -378,12 +391,12 @@ async function load(): Promise<void> {
 }
 
 /** 进度更新（文字流） */
-function onFlowProgress(payload: { chapterIndex: number; page: number; percent: number }): void {
+function onFlowProgress(payload: Pick<ReadingProgress, 'chapterIndex' | 'page' | 'percent' | 'mode'>): void {
   currentChapter.value = payload.chapterIndex
   pagePercent.value = payload.percent
   const total = doc.value?.chapters.length ?? 1
   bookPercent.value = Math.min((payload.chapterIndex + payload.percent) / total, 1)
-  scheduleSave({ chapterIndex: payload.chapterIndex, page: payload.page, percent: payload.percent, bookPercent: bookPercent.value })
+  scheduleSave({ ...payload, bookPercent: bookPercent.value })
 }
 
 /** 章节就绪 */
@@ -396,11 +409,11 @@ function onFlowReady(payload: { chapterIndex: number; title: string; paragraphs:
 }
 
 /** PDF 进度 */
-function onPdfProgress(payload: { page: number; percent: number }): void {
+function onPdfProgress(payload: { page: number; percent: number; scrollOffset: number }): void {
   currentChapter.value = payload.page
   pagePercent.value = payload.percent
   bookPercent.value = payload.percent
-  scheduleSave({ chapterIndex: payload.page, page: 0, percent: payload.percent, bookPercent: payload.percent })
+  scheduleSave({ chapterIndex: payload.page, page: 0, percent: payload.percent, bookPercent: payload.percent, scrollOffset: payload.scrollOffset, mode: settings.reader.mode })
 }
 
 /** PDF 页信息 */
@@ -418,12 +431,12 @@ function onPdfLoaded(payload: { pageCount: number }): void {
 }
 
 /** 漫画进度 */
-function onComicProgress(payload: { page: number; percent: number }): void {
+function onComicProgress(payload: { page: number; percent: number; scrollOffset: number }): void {
   currentChapter.value = payload.page
   pageCount.value = doc.value?.pages?.length ?? 1
   bookPercent.value = payload.percent
   pagePercent.value = payload.percent
-  scheduleSave({ chapterIndex: payload.page, page: 0, percent: payload.percent, bookPercent: payload.percent })
+  scheduleSave({ chapterIndex: payload.page, page: 0, percent: payload.percent, bookPercent: payload.percent, scrollOffset: payload.scrollOffset, mode: settings.reader.mode })
 }
 
 /** 漫画就绪 */
@@ -433,11 +446,46 @@ function onComicReady(payload: { page: number }): void {
 }
 
 /** 延迟保存进度，避免高频写库 */
-function scheduleSave(progress: { chapterIndex: number; page: number; percent: number; bookPercent: number }): void {
+function scheduleSave(progress: ProgressUpdate): void {
+  pendingProgress = progress
   if (saveTimer) clearTimeout(saveTimer)
-  saveTimer = setTimeout(() => {
-    void saveProgress(props.bookId, progress).catch((err) => console.warn('[reader] 保存进度失败', err))
-  }, PROGRESS_SAVE_DELAY)
+  saveTimer = setTimeout(flushProgress, PROGRESS_SAVE_DELAY)
+}
+
+function flushProgress(): Promise<void> {
+  if (saveTimer) clearTimeout(saveTimer)
+  saveTimer = null
+  const progress = pendingProgress
+  pendingProgress = null
+  if (progress) {
+    const bookId = props.bookId
+    progressWrite = progressWrite
+      .then(() => saveProgress(bookId, progress))
+      .catch((err) => console.warn('[reader] 保存进度失败', err))
+  }
+  return progressWrite
+}
+
+async function closeBook(): Promise<void> {
+  if (closing) return
+  closing = true
+  captureScrollProgress()
+  // 等待写库后再返回，书架刷新即可读到最新进度。
+  do {
+    await flushProgress()
+  } while (pendingProgress)
+  if (!disposed) emit('back')
+}
+
+function onPageHide(): void {
+  captureScrollProgress()
+  void flushProgress()
+}
+
+function captureScrollProgress(): void {
+  flowRef.value?.captureScrollProgress()
+  pdfRef.value?.captureScrollProgress()
+  comicRef.value?.captureScrollProgress()
 }
 
 /** 键盘与窗口事件 */
@@ -721,14 +769,16 @@ function toast(message: string, type: 'info' | 'success' | 'error' = 'info'): vo
 }
 
 onMounted(async () => {
+  window.addEventListener('pagehide', onPageHide)
   await load()
-  window.addEventListener('keydown', onKeydown)
+  if (!disposed) window.addEventListener('keydown', onKeydown)
 })
 
 onBeforeUnmount(() => {
+  if (!closing) onPageHide()
   disposed = true
+  window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener('keydown', onKeydown)
-  if (saveTimer) clearTimeout(saveTimer)
   if (seekTimer) clearTimeout(seekTimer)
   player.stop()
 })

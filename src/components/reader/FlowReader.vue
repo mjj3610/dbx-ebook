@@ -18,7 +18,7 @@
     </div>
 
     <!-- 滚动模式 -->
-    <div v-else ref="scrollerRef" class="scroller" @scroll.passive="onScroll" @mouseup="onMouseUp" @touchend="onMouseUp">
+    <div v-else ref="scrollerRef" class="scroller" @scroll.passive="captureScrollProgress" @mouseup="onMouseUp" @touchend="onMouseUp">
       <div
         v-for="(chapter, index) in doc.chapters"
         :key="chapter.id"
@@ -44,7 +44,8 @@ import {
   readSelection,
   waitImages,
 } from '../../core/render'
-import type { BookDoc, NoteRecord, ReaderSettings } from '../../core/types'
+import { readScrollPosition, restoreScrollPosition } from '../../core/scrollPosition'
+import type { BookDoc, NoteRecord, ReaderSettings, ReadingProgress } from '../../core/types'
 import { t } from '../../i18n'
 import AppIcon from '../ui/AppIcon.vue'
 
@@ -55,10 +56,11 @@ const props = defineProps<{
   initialChapter: number
   initialPage: number
   initialPercent: number
+  initialMode?: ReadingProgress['mode']
 }>()
 
 const emit = defineEmits<{
-  (event: 'progress', payload: { chapterIndex: number; page: number; percent: number }): void
+  (event: 'progress', payload: Pick<ReadingProgress, 'chapterIndex' | 'page' | 'percent' | 'mode'>): void
   (event: 'selection', payload: { text: string; start: number; end: number; rect: DOMRect } | null): void
   (event: 'ready', payload: { chapterIndex: number; title: string; paragraphs: string[] }): void
 }>()
@@ -75,10 +77,12 @@ const pageCount = ref(1)
 const spreadWidth = ref(0)
 
 const shells = new Map<number, HTMLElement>()
-const mountedChapters = new Set<number>()
+const scrollMounts = new Map<number, Promise<void>>()
 let observer: IntersectionObserver | null = null
 let resizeObserver: ResizeObserver | null = null
-/** 重建期间抑制滚动回调，避免进度抖动 */
+let pagedRender = 0
+let scrollRestore = 0
+let positionPercent = props.initialPercent
 let restoring = false
 
 /** 注入书籍的样式表 */
@@ -89,8 +93,8 @@ const currentChapter = computed(() => props.doc.chapters[chapterIndex.value])
 
 /** 设置滚动容器的章节节点引用 */
 function setShell(el: HTMLElement | null, index: number): void {
-  if (!el) return
-  shells.set(index, el)
+  if (el) shells.set(index, el)
+  else shells.delete(index)
 }
 
 /** 应用本章高亮 */
@@ -100,19 +104,19 @@ function applyChapterNotes(root: ShadowRoot, index: number): void {
 }
 
 /** 分页模式：挂载章节并测量页数 */
-async function renderPaged(keepPercent = false): Promise<void> {
+async function renderPaged(percent?: number): Promise<void> {
   const host = hostRef.value
   const stage = stageRef.value
   if (!host || !stage || !currentChapter.value) return
 
-  const ratio = keepPercent && pageCount.value > 1 ? page.value / (pageCount.value - 1) : 0
+  const render = ++pagedRender
   const root = mountChapter(host, currentChapter.value, bookCss.value)
   await waitImages(root)
+  if (render !== pagedRender || host !== hostRef.value) return
   applyChapterNotes(root, chapterIndex.value)
   measure(host, stage)
-  if (keepPercent) page.value = Math.round(ratio * Math.max(pageCount.value - 1, 0))
   // 重建时直接落位，不做翻页动画（measure 已把位移归零，动画会横跨整章）
-  setPage(page.value, false)
+  setPage(percent === undefined ? page.value : Math.round(percent * (pageCount.value - 1)), false, percent)
   emitReady()
 }
 
@@ -173,7 +177,7 @@ function measure(host: HTMLElement, stage: HTMLElement): void {
 }
 
 /** 翻到指定页 */
-function setPage(target: number, animate = true): void {
+function setPage(target: number, animate = true, percent?: number): void {
   const host = hostRef.value
   if (!host) return
   page.value = Math.min(Math.max(target, 0), Math.max(pageCount.value - 1, 0))
@@ -186,63 +190,57 @@ function setPage(target: number, animate = true): void {
     if (animate) void book.offsetWidth
     book.style.transform = `translate3d(${-page.value * step}px, 0, 0)`
   }
-  emitProgress()
+  emitProgress(percent ?? (pageCount.value > 1 ? page.value / (pageCount.value - 1) : 0))
 }
 
 /** 滚动模式：挂载章节内容 */
-async function mountForScroll(index: number): Promise<void> {
+function mountForScroll(index: number): Promise<void> | undefined {
+  const mounted = scrollMounts.get(index)
+  if (mounted) return mounted
   const shell = shells.get(index)
   const chapter = props.doc.chapters[index]
   if (!shell || !chapter) return
   const root = mountChapter(shell, chapter, bookCss.value)
-  await waitImages(root)
-  applyChapterNotes(root, index)
-  mountedChapters.add(index)
+  const ready = waitImages(root).then(() => {
+    if (shell !== shells.get(index) || scrollMounts.get(index) !== ready) return
+    applyChapterNotes(root, index)
+  })
+  scrollMounts.set(index, ready)
+  return ready
 }
 
-/** 滚动容器滚动处理 */
-function onScroll(): void {
-  if (restoring) return
+function scrollInset(scroller: HTMLElement): number {
+  return parseFloat(getComputedStyle(scroller).paddingTop) || 0
+}
+
+function scrollPosition(): ReturnType<typeof readScrollPosition> {
   const scroller = scrollerRef.value
-  if (!scroller) return
-  // 以视口中线判定当前章节
-  const middle = scroller.scrollTop + scroller.clientHeight / 2
-  let active = chapterIndex.value
-  for (const [index, shell] of shells) {
-    const top = shell.offsetTop
-    const bottom = top + shell.offsetHeight
-    if (middle >= top && middle < bottom) {
-      active = index
-      break
-    }
-  }
-  if (active !== chapterIndex.value) {
-    chapterIndex.value = active
+  if (scroller) return readScrollPosition(scroller, shells, scrollInset(scroller))
+}
+
+/** 滚动事件与关闭前取样共用同一套坐标。 */
+function captureScrollProgress(): void {
+  if (restoring || props.settings.mode !== 'scroll') return
+  const position = scrollPosition()
+  if (!position) return
+  const { index, offset, height } = position
+  if (index !== chapterIndex.value) {
+    chapterIndex.value = index
     emitReady()
   }
-  const shell = shells.get(active)
-  let percent = 0
-  if (shell && shell.offsetHeight > 0) {
-    percent = (middle - shell.offsetTop) / shell.offsetHeight
-  }
-  page.value = 0
-  pageCount.value = 1
-  emitProgress(Math.min(Math.max(percent, 0), 1))
+  const viewportHeight = scrollerRef.value?.clientHeight ?? 1
+  page.value = Math.floor(Math.min(offset, Math.max(height - 1, 0)) / Math.max(viewportHeight, 1))
+  emitProgress(Math.min(offset / height, 1))
 }
 
 /** 分发进度 */
-function emitProgress(percentOverride?: number): void {
-  const percent =
-    percentOverride ??
-    (props.settings.mode === 'scroll'
-      ? 0
-      : pageCount.value > 1
-        ? page.value / (pageCount.value - 1)
-        : 0)
+function emitProgress(percent: number): void {
+  positionPercent = percent
   emit('progress', {
     chapterIndex: chapterIndex.value,
     page: page.value,
     percent,
+    mode: props.settings.mode,
   })
 }
 
@@ -306,26 +304,14 @@ function prev(): void {
 async function goToChapter(index: number, targetPage = 0): Promise<void> {
   const target = Math.min(Math.max(index, 0), props.doc.chapters.length - 1)
   if (props.settings.mode === 'scroll') {
-    chapterIndex.value = target
-    await nextTick()
-    const shell = shells.get(target)
-    if (shell) {
-      restoring = true
-      scrollerRef.value?.scrollTo({ top: shell.offsetTop, behavior: 'auto' })
-      setTimeout(() => {
-        restoring = false
-      }, 60)
-    }
-    emitReady()
+    await restoreScroll(target, 0)
     return
   }
 
   chapterIndex.value = target
   page.value = targetPage === Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : targetPage
   await nextTick()
-  await renderPaged(false)
-  if (targetPage === Number.MAX_SAFE_INTEGER) setPage(pageCount.value - 1)
-  emitReady()
+  await renderPaged()
 }
 
 /** 鼠标抬起：读取选中文本 */
@@ -363,67 +349,85 @@ function chapterTextLength(index: number): number {
 }
 
 /** 启用滚动模式的懒加载观察器 */
-async function setupScroll(): Promise<void> {
+function setupScroll(): void {
   observer?.disconnect()
-  await nextTick()
+  const scroller = scrollerRef.value
+  if (!scroller) return
   observer = new IntersectionObserver(
     (entries) => {
+      if (scroller !== scrollerRef.value) return
       entries.forEach((entry) => {
         if (!entry.isIntersecting) return
         const index = Number((entry.target as HTMLElement).dataset.index ?? '0')
-        if (mountedChapters.has(index)) return
         void mountForScroll(index)
+        observer?.unobserve(entry.target)
       })
     },
-    { root: scrollerRef.value, rootMargin: '800px 0px' },
+    { root: scroller, rootMargin: '800px 0px' },
   )
   shells.forEach((shell) => observer?.observe(shell))
-  // 滚动模式不会分页，页数固定为 1
-  pageCount.value = 1
-  emitReady()
 }
 
 /** 滚动模式定位到当前章节 */
-async function restoreScroll(percent = props.initialPercent): Promise<void> {
-  await nextTick()
-  const shell = shells.get(chapterIndex.value)
-  if (!shell) return
+async function restoreScroll(index: number, percent: number, legacyMidpoint = false): Promise<void> {
+  const scroller = scrollerRef.value
+  const shell = shells.get(index)
+  if (!scroller || !shell) return
+  const restore = ++scrollRestore
   restoring = true
-  scrollerRef.value?.scrollTo({ top: shell.offsetTop + shell.offsetHeight * percent })
-  setTimeout(() => {
-    restoring = false
-  }, 120)
+  await Promise.all([mountForScroll(index - 1), mountForScroll(index)])
+  if (restore !== scrollRestore || scroller !== scrollerRef.value) return
+  const inset = scrollInset(scroller)
+  // 旧滚动记录的页码恒为 0，非零百分比以视口中线为基准。
+  const fraction = legacyMidpoint
+    ? percent - (scroller.clientHeight / 2 - inset) / Math.max(shell.offsetHeight, 1)
+    : percent
+  restoreScrollPosition(scroller, shell, fraction, inset)
+  chapterIndex.value = index
+  restoring = false
+  emitReady()
+  captureScrollProgress()
 }
 
 /** 重建当前视图（设置变化后调用） */
 async function rebuild(): Promise<void> {
   if (props.settings.mode === 'scroll') {
-    const targets = Array.from(mountedChapters)
-    for (const index of targets) {
-      const shell = shells.get(index)
-      if (!shell) continue
-      const root = mountChapter(shell, props.doc.chapters[index], bookCss.value)
-      await waitImages(root)
-      applyChapterNotes(root, index)
-    }
+    if (restoring) return
+    const targets = Array.from(scrollMounts.keys())
+    scrollMounts.clear()
+    await Promise.all([restoreScroll(chapterIndex.value, positionPercent), ...targets.map(mountForScroll)])
     return
   }
-  await renderPaged(true)
+  await renderPaged(positionPercent)
 }
 
 /** 初始化 */
 onMounted(async () => {
   if (props.settings.mode === 'scroll') {
-    await setupScroll()
-    await restoreScroll()
+    const scroller = scrollerRef.value
+    const legacyScroll = !props.initialMode && props.initialPage === 0 && props.initialPercent > 0
+    await restoreScroll(chapterIndex.value, props.initialPercent, legacyScroll)
+    if (scroller === scrollerRef.value) setupScroll()
     return
   }
 
-  await renderPaged(false)
+  const initialMode = props.initialMode
+  const legacyScroll = !initialMode && props.initialPage === 0 && props.initialPercent > 0
+  await renderPaged(legacyScroll || (initialMode && initialMode !== props.settings.mode) ? props.initialPercent : undefined)
+})
+
+watch(stageRef, (stage) => {
+  resizeObserver?.disconnect()
+  if (!stage) return
+  let width = stage.clientWidth
+  let height = stage.clientHeight
   resizeObserver = new ResizeObserver(() => {
-    void renderPaged(true)
+    if (width === stage.clientWidth && height === stage.clientHeight) return
+    width = stage.clientWidth
+    height = stage.clientHeight
+    void renderPaged(positionPercent)
   })
-  if (stageRef.value) resizeObserver.observe(stageRef.value)
+  resizeObserver.observe(stage)
 })
 
 onBeforeUnmount(() => {
@@ -432,23 +436,34 @@ onBeforeUnmount(() => {
   observer = null
   resizeObserver = null
   shells.clear()
-  mountedChapters.clear()
+  scrollMounts.clear()
+  pagedRender++
+  scrollRestore++
 })
 
 // 阅读模式切换：重建视图
 watch(
   () => props.settings.mode,
   async (mode) => {
-    await nextTick()
-    if (mode === 'scroll') {
-      await setupScroll()
-      await restoreScroll(0)
-      return
-    }
+    const position = scrollPosition()
+    const chapter = !restoring && position ? position.index : chapterIndex.value
+    const percent = !restoring && position ? Math.min(position.offset / position.height, 1) : positionPercent
     observer?.disconnect()
     observer = null
-    mountedChapters.clear()
-    await renderPaged(false)
+    pagedRender++
+    scrollRestore++
+    restoring = false
+    if (mode !== 'scroll') scrollMounts.clear()
+    chapterIndex.value = chapter
+    await nextTick()
+    if (mode !== props.settings.mode) return
+    if (mode === 'scroll') {
+      const scroller = scrollerRef.value
+      await restoreScroll(chapter, percent)
+      if (scroller === scrollerRef.value) setupScroll()
+      return
+    }
+    await renderPaged(percent)
   },
 )
 
@@ -473,7 +488,7 @@ watch(
   { deep: true },
 )
 
-defineExpose({ next, prev, goToChapter, markSpeech, getParagraphs, chapterTextLength })
+defineExpose({ next, prev, goToChapter, markSpeech, getParagraphs, chapterTextLength, captureScrollProgress })
 </script>
 
 <style scoped>
@@ -512,7 +527,6 @@ defineExpose({ next, prev, goToChapter, markSpeech, getParagraphs, chapterTextLe
   overflow-y: auto;
   overflow-x: hidden;
   padding: 24px var(--reader-padding, 48px) 40vh;
-  scroll-behavior: smooth;
 }
 
 .scroll-chapter {

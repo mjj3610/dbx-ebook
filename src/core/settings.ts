@@ -13,7 +13,7 @@ import {
   LS_TTS,
   LS_WEBDAV,
 } from './constants'
-import type { ReaderSettings, TranslateSettings, TtsSettings, WebdavSettings } from './types'
+import type { ReaderSettings, ReadingMode, TranslateSettings, TtsSettings, WebdavSettings } from './types'
 
 /** 全局设置状态 */
 export const settings = reactive({
@@ -22,6 +22,7 @@ export const settings = reactive({
   translate: { ...DEFAULT_TRANSLATE_SETTINGS } as TranslateSettings,
   webdav: { ...DEFAULT_WEBDAV_SETTINGS } as WebdavSettings,
 })
+let selectedReadingMode = false
 
 /** 安全读取 JSON */
 function readJson<T>(key: string, fallback: T): T {
@@ -65,6 +66,17 @@ function hasReaderSettings(): boolean {
   }
 }
 
+export function selectReadingMode(mode: ReadingMode): void {
+  selectedReadingMode = true
+  settings.reader.mode = mode
+}
+
+/** 沙箱无法保存全局设置时，从书籍进度恢复上次排版。 */
+export function restoreReadingMode(mode: ReadingMode | undefined): void {
+  if (selectedReadingMode || hasReaderSettings()) return
+  if (mode === 'paged' || mode === 'double' || mode === 'scroll') settings.reader.mode = mode
+}
+
 /**
  * 首次运行时跟随宿主语言与深浅色
  * 已存在本地阅读设置（用户改过）时不覆盖，保证用户选择优先
@@ -99,6 +111,7 @@ export function persistWebdav(): void {
 
 /** 恢复默认阅读设置 */
 export function resetReaderSettings(): void {
+  selectedReadingMode = true
   Object.assign(settings.reader, DEFAULT_READER_SETTINGS)
   persistReader()
 }

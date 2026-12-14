@@ -89,10 +89,14 @@ export interface BookDoc {
 export interface ReadingProgress {
   /** 当前章节索引（flow / comic / pdf 均复用为页索引） */
   chapterIndex: number
-  /** 章节内页码（分页模式） */
+  /** 章节内页码（滚动模式按视口高度计页） */
   page: number
-  /** 章节内百分比 0~1（滚动模式） */
+  /** 章节内相对位置 0~1（滚动模式为章节高度内的偏移比例） */
   percent: number
+  /** 进度记录对应的排版，旧记录可缺省 */
+  mode?: ReaderSettings['mode']
+  /** PDF / 漫画滚动模式下，当前页内的相对偏移 0~1 */
+  scrollOffset?: number
   /** 全书进度 0~1 */
   bookPercent: number
   /** 更新时间戳 */

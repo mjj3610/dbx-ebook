@@ -6,11 +6,10 @@
  */
 import { chromium } from 'playwright-core'
 import { resolve } from 'node:path'
-import { cpSync, rmSync, existsSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 
-const CHROME = resolve(process.env.LOCALAPPDATA ?? '', 'ms-playwright/chromium-1140/chrome-win/chrome.exe')
+const CHROME = process.env.E2E_BROWSER ?? resolve(process.env.LOCALAPPDATA ?? '', 'ms-playwright/chromium-1140/chrome-win/chrome.exe')
 const BASE = process.env.E2E_BASE ?? 'http://localhost:4173'
-const FIXTURE_DIR = resolve('ui/fixtures')
 
 const errors = []
 let failed = 0
@@ -24,10 +23,6 @@ function check(name, condition, detail = '') {
   }
 }
 
-// 将样本复制到预览目录，供页面通过 fetch 读取
-if (existsSync(FIXTURE_DIR)) rmSync(FIXTURE_DIR, { recursive: true })
-cpSync('fixtures', FIXTURE_DIR, { recursive: true })
-
 const browser = await chromium.launch({ executablePath: CHROME, headless: true })
 const page = await browser.newPage({ viewport: { width: 1280, height: 860 } })
 page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`))
@@ -39,16 +34,16 @@ await page.goto(BASE, { waitUntil: 'networkidle' })
 
 /** 通过 drop 导入指定文件 */
 async function dropFiles(names) {
-  await page.evaluate(async (list) => {
+  const files = names.map((name) => [name, readFileSync(resolve('fixtures', name)).toString('base64')])
+  await page.evaluate((list) => {
     const transfer = new DataTransfer()
-    for (const name of list) {
-      const response = await fetch(`/fixtures/${name}`)
-      const blob = await response.blob()
-      transfer.items.add(new File([blob], name))
+    for (const [name, base64] of list) {
+      const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))
+      transfer.items.add(new File([bytes], name))
     }
     const target = document.querySelector('.app')
     target.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }))
-  }, names)
+  }, files)
 }
 
 console.log('\n[1] 书架与导入')
@@ -68,8 +63,7 @@ await dropFiles([
   'evil-html.html',
   'evil-md.md',
 ])
-await page.waitForSelector('.card', { timeout: 20000 })
-await page.waitForTimeout(1500)
+await page.waitForFunction(() => document.querySelectorAll('.card').length === 13, undefined, { timeout: 30000 })
 const cardCount = await page.locator('.card').count()
 check('导入 13 本书', cardCount === 13, `实际 ${cardCount}`)
 
@@ -571,6 +565,72 @@ const rtfText = await readShadowText()
 check('RTF \\ansicpg936 中文正确', rtfText.includes('山间的清晨'), rtfText.slice(0, 40))
 check('RTF \\uN 转义正确', rtfText.includes('江河'), rtfText.slice(0, 40))
 
+console.log('\n[7c] 滚动进度保存、重开和排版切换')
+async function setReadingMode(label) {
+  await page.locator('.right .icon-btn').nth(3).click()
+  await page.locator('.segmented button', { hasText: label }).click()
+  await page.keyboard.press('Escape')
+}
+
+for (const [title, viewport, target, offset] of [
+  ['long', '.scroller', '.scroll-chapter[data-index="2"]', 960],
+  ['multi', '.pages-viewport', '.page-shell[data-index="1"]', 120],
+  ['comic', '.comic-reader', '.comic-img-scroll:nth-child(2)', 120],
+]) {
+  await backToShelf()
+  await openBook(title)
+  await setReadingMode('滚动')
+  if (title === 'long') {
+    await page.locator('.range').evaluate((slider) => {
+      slider.value = '400'
+      slider.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  if (title === 'multi') await page.waitForSelector('.pages-viewport[aria-busy="false"]')
+  await page.waitForFunction((selector) => {
+    const element = document.querySelector(selector)
+    return element?.getBoundingClientRect().height > 200
+  }, target)
+  const readOffset = () => page.evaluate(({ viewport, target }) => {
+    const scroller = document.querySelector(viewport)
+    const element = document.querySelector(target)
+    return scroller.getBoundingClientRect().top - element.getBoundingClientRect().top
+  }, { viewport, target })
+
+  // 与滚动在同一任务中关闭，覆盖主动采样及写入未到防抖时限的进度。
+  const before = await page.evaluate(({ viewport, target, offset }) => {
+    const scroller = document.querySelector(viewport)
+    const element = document.querySelector(target)
+    scroller.scrollTop += element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + offset
+    const actual = scroller.getBoundingClientRect().top - element.getBoundingClientRect().top
+    document.querySelector('.topbar .left .icon-btn').click()
+    return actual
+  }, { viewport, target, offset })
+  check(`${title} 滚动到目标章节或页及页内偏移`, Math.abs(before - offset) <= 2, `offset=${before}`)
+  await page.waitForSelector('.shelf')
+  await page.reload()
+  await openBook(title)
+  if (title === 'multi') await page.waitForSelector('.pages-viewport[aria-busy="false"]')
+  const restored = await readOffset()
+  check(`${title} 刷新后重开恢复页内偏移`, Math.abs(restored - before) <= 2, `${before} → ${restored}`)
+
+  await setReadingMode('单页')
+  await page.waitForSelector('.mode-paged')
+  if (title === 'long') {
+    const single = await flowMetrics()
+    check('滚动切到单页后位于章内非首页', single.transform !== 'translate3d(0px, 0px, 0px)', single.transform)
+  }
+  await setReadingMode('双页')
+  await page.waitForSelector('.mode-double')
+  await setReadingMode('滚动')
+  await page.waitForSelector(target)
+  if (title === 'multi') await page.waitForSelector('.pages-viewport[aria-busy="false"]')
+  await page.waitForTimeout(500)
+  const switched = await readOffset()
+  check(`${title} 单页、双页和滚动模式间同步位置`, Math.abs(switched - restored) <= 4, `${restored} → ${switched}`)
+  await setReadingMode('单页')
+}
+
 console.log('\n[8] 备份导出')
 await backToShelf()
 await page.locator('.tools .btn-backup').click()
@@ -587,6 +647,5 @@ errors.slice(0, 8).forEach((item) => console.log(`  ! ${item}`))
 check('无运行时错误', errors.length === 0, `${errors.length} 条`)
 
 await browser.close()
-rmSync(FIXTURE_DIR, { recursive: true, force: true })
 console.log(`\n结果：${failed === 0 ? '全部通过' : `${failed} 项失败`}`)
 process.exit(failed === 0 ? 0 : 1)
