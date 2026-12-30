@@ -263,7 +263,10 @@ class LibraryBackend implements StorageBackend {
     await this.ready
     if (store === STORE_BOOKS) return this.books.get(key) as T | undefined
     if (store === STORE_NOTES) return this.notes.get(key) as T | undefined
-    if (store === STORE_KV) return this.kv.get(key) as T | undefined
+    if (store === STORE_KV) {
+      // 与 IndexedDB、内存后端及 getAll 一致，返回整条记录。
+      return this.kv.has(key) ? ({ key, value: this.kv.get(key) } as T) : undefined
+    }
     if (store === STORE_FILES) {
       const blob = await this.getBookFile(key)
       return blob ? ({ id: key, blob } as unknown as T) : undefined

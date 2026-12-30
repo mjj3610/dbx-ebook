@@ -1,17 +1,24 @@
 /**
- * 设置存储：localStorage 持久化 + 全局响应式状态
+ * 设置存储：优先使用 localStorage，沙箱内仅将阅读偏好存入书库
  * 说明：密钥类字段仅保存在本地，不随备份包导出（安全要求）
  */
 import { reactive } from 'vue'
+import { getCache, setCache } from './db'
 import {
   DEFAULT_READER_SETTINGS,
   DEFAULT_TRANSLATE_SETTINGS,
   DEFAULT_TTS_SETTINGS,
   DEFAULT_WEBDAV_SETTINGS,
+  FONT_FAMILIES,
+  FONT_SIZE_MAX,
+  FONT_SIZE_MIN,
   LS_READER,
   LS_TRANSLATE,
   LS_TTS,
   LS_WEBDAV,
+  PADDING_MAX,
+  PADDING_MIN,
+  THEMES,
 } from './constants'
 import type { ReaderSettings, TranslateSettings, TtsSettings, WebdavSettings } from './types'
 
@@ -44,25 +51,41 @@ function writeJson(key: string, value: unknown): void {
   }
 }
 
+let readerSaved = false
+let pendingWrite = Promise.resolve()
+
+/** 只保留阅读面板的字段，避免把额外数据带进书库，或让损坏的值破坏首屏。 */
+function readerSnapshot(input?: Partial<ReaderSettings>): ReaderSettings | undefined {
+  if (!input || typeof input !== 'object' || !Object.keys(DEFAULT_READER_SETTINGS).some(key => key in input)) return
+  const { mode, fontSize, lineHeight, fontFamily, padding, theme, locale } = { ...DEFAULT_READER_SETTINGS, ...input }
+  if (!['paged', 'double', 'scroll'].includes(mode) || !['zh-CN', 'en'].includes(locale)) return
+  if (!Object.keys(THEMES).includes(theme) || !Object.keys(FONT_FAMILIES).includes(fontFamily)) return
+  if (!Number.isFinite(fontSize) || fontSize < FONT_SIZE_MIN || fontSize > FONT_SIZE_MAX) return
+  if (!Number.isFinite(padding) || padding < PADDING_MIN || padding > PADDING_MAX) return
+  if (!Number.isFinite(lineHeight) || lineHeight < 1.2 || lineHeight > 2.6) return
+  return { mode, fontSize, lineHeight, fontFamily, padding, theme, locale }
+}
+
 /** 载入全部设置 */
-export function loadSettings(): void {
-  Object.assign(settings.reader, readJson(LS_READER, DEFAULT_READER_SETTINGS))
+export async function loadSettings(): Promise<void> {
+  let reader = readerSnapshot(readJson(LS_READER, {}))
+  if (!reader) {
+    try {
+      reader = readerSnapshot(await getCache<ReaderSettings>(LS_READER))
+    } catch (error) {
+      console.warn('[settings] 读取书库中的阅读设置失败', error)
+    }
+  }
+  readerSaved = Boolean(reader)
+  Object.assign(settings.reader, DEFAULT_READER_SETTINGS, reader)
   Object.assign(settings.tts, readJson(LS_TTS, DEFAULT_TTS_SETTINGS))
   Object.assign(settings.translate, readJson(LS_TRANSLATE, DEFAULT_TRANSLATE_SETTINGS))
   Object.assign(settings.webdav, readJson(LS_WEBDAV, DEFAULT_WEBDAV_SETTINGS))
 }
 
-/**
- * 判断用户是否已显式保存过阅读设置
- * 宿主沙箱可能是不透明来源（sandbox 无 allow-same-origin），访问 localStorage 会抛 SecurityError，
- * 此处必须兜底，否则整个 bootstrap 会中断导致白屏
- */
+/** 开启书籍或应用宿主默认值时，均以已经保存的用户偏好为先。 */
 function hasReaderSettings(): boolean {
-  try {
-    return Boolean(localStorage.getItem(LS_READER))
-  } catch {
-    return false
-  }
+  return readerSaved
 }
 
 /**
@@ -78,8 +101,20 @@ export function applyHostDefaults(appearance: string, locale: 'zh-CN' | 'en'): v
 }
 
 /** 保存阅读设置 */
-export function persistReader(): void {
-  writeJson(LS_READER, settings.reader)
+export function persistReader(): Promise<void> {
+  const snapshot = readerSnapshot(settings.reader)
+  if (!snapshot) return pendingWrite
+  try {
+    localStorage.setItem(LS_READER, JSON.stringify(snapshot))
+    readerSaved = true
+  } catch {
+    // 不透明来源禁止访问 localStorage。按修改顺序写入快照，避免旧值覆盖新值。
+    pendingWrite = pendingWrite.then(async () => {
+      await setCache(LS_READER, snapshot)
+      readerSaved = true
+    }).catch(error => console.warn('[settings] 保存阅读设置失败', error))
+  }
+  return pendingWrite
 }
 
 /** 保存听书设置 */
